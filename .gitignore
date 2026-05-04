@@ -218,3 +218,4 @@ __marimo__/
 .streamlit/secrets.toml
 
 markets_cache.json
+.DS_Store
