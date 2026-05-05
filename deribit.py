@@ -64,12 +64,46 @@ def get_iv_at_strike(expiry_ts, target_strike, instruments):
     if mark_iv_pct is None:
         return None
     
-    iv = mark_iv_pct / 100
-    
     return {
         "instrument_name": instrument_name,
         "actual_strike": actual_strike,
-        "iv": iv,
+        "iv": mark_iv_pct / 100,
+    }
+
+
+def get_iv_at_strike_with_meta(expiry_ts, target_strike, instruments):
+    """Like get_iv_at_strike but also returns underlying_price and response timestamp."""
+    matching = [
+        inst for inst in instruments
+        if inst["expiration_timestamp"] // 1000 == expiry_ts
+        and inst["option_type"] == "call"
+    ]
+    
+    if not matching:
+        return None
+    
+    closest = min(matching, key=lambda inst: abs(inst["strike"] - target_strike))
+    
+    url = f"{DERIBIT_API}/ticker"
+    params = {"instrument_name": closest["instrument_name"]}
+    response = requests.get(url, params=params)
+    data = response.json()
+    
+    if "result" not in data:
+        return None
+    
+    result = data["result"]
+    mark_iv_pct = result.get("mark_iv")
+    underlying = result.get("underlying_price")
+    timestamp_ms = result.get("timestamp")
+    
+    if mark_iv_pct is None or underlying is None:
+        return None
+    
+    return {
+        "iv": mark_iv_pct / 100,
+        "underlying_price": underlying,
+        "timestamp_ms": timestamp_ms,
     }
 
 
@@ -93,14 +127,48 @@ def interpolate_iv(expiry_before_ts, iv_before, expiry_after_ts, iv_after, targe
     return iv_target
 
 
+def get_iv_for_market(target_strike, target_expiry_ts, instruments=None):
+    """Top-level function: given a strike and Polymarket expiry timestamp,
+    return interpolated IV plus Deribit's underlying price + response freshness."""
+    if instruments is None:
+        instruments = get_btc_instruments()
+    
+    expiries = sorted({inst["expiration_timestamp"] // 1000 for inst in instruments})
+    before, after = find_bracketing_expiries(target_expiry_ts, expiries)
+    
+    if before is None or after is None:
+        return None
+    
+    iv_before_data = get_iv_at_strike_with_meta(before, target_strike, instruments)
+    iv_after_data = get_iv_at_strike_with_meta(after, target_strike, instruments)
+    
+    if iv_before_data is None or iv_after_data is None:
+        return None
+    
+    now_ts = int(datetime.now(timezone.utc).timestamp())
+    iv_target = interpolate_iv(
+        before, iv_before_data["iv"],
+        after, iv_after_data["iv"],
+        target_expiry_ts, now_ts
+    )
+    
+    underlying = iv_before_data["underlying_price"]
+    response_age = (now_ts * 1000 - iv_before_data["timestamp_ms"]) / 1000
+    
+    return {
+        "iv": iv_target,
+        "underlying_price": underlying,
+        "response_age_seconds": response_age,
+    }
+
+
 if __name__ == "__main__":
     instruments = get_btc_instruments()
     expiries = sorted({inst["expiration_timestamp"] // 1000 for inst in instruments})
     
     print(f"Found {len(expiries)} unique BTC option expiries\n")
     
-    # test target — pretend Polymarket expires May 5 at 12:00 UTC
-    test_target = datetime(2026, 5, 5, 12, 0, tzinfo=timezone.utc)
+    test_target = datetime(2026, 5, 8, 12, 0, tzinfo=timezone.utc)
     test_target_ts = int(test_target.timestamp())
     
     before, after = find_bracketing_expiries(test_target_ts, expiries)
@@ -118,7 +186,6 @@ if __name__ == "__main__":
     print(f"  Before ({iv_before['instrument_name']}): IV = {iv_before['iv']*100:.2f}%")
     print(f"  After  ({iv_after['instrument_name']}): IV = {iv_after['iv']*100:.2f}%")
     
-    # interpolate to target
     now_ts = int(datetime.now(timezone.utc).timestamp())
     iv_target = interpolate_iv(
         before, iv_before["iv"],
