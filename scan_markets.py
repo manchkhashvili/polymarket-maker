@@ -87,7 +87,7 @@ for m in btc_markets:
 # apply filters
 filtered = [
     c for c in candidates
-    if 0.5 <= c["days_to_expiry"] <= 35
+    if 1 <= c["days_to_expiry"] <= 15
     and c["volume_24h"] >= 1000
     and c["spread"] >= 0.005
     and is_price_trigger_market(c["question"])
@@ -96,7 +96,7 @@ filtered = [
 filtered.sort(key=lambda c: c["volume_24h"], reverse=True)
 
 print(f"\nCandidates after filtering: {len(filtered)}\n")
-for c in filtered[:20]:
+for c in filtered:
     print(c)
 
 

@@ -1,2 +1,5 @@
 requests
 scipy
+python-dotenv
+py-clob-client
+py-clob-client-v2
