@@ -4,7 +4,6 @@ import os
 from datetime import datetime, timezone
 from collections import Counter
 
-CACHE_FILE = "markets_cache.json"
 PRICE_TRIGGER_KEYWORDS = ["above", "below", "hit", "reach", "dip", "between"]
 
 
@@ -12,39 +11,30 @@ def is_price_trigger_market(question):
     q = question.lower()
     return any(kw in q for kw in PRICE_TRIGGER_KEYWORDS)
 
+# fetch all active markets from Polymarket
+url = "https://gamma-api.polymarket.com/markets"
+all_markets = []
+offset = 0
+limit = 500
 
-# load or fetch markets
-if os.path.exists(CACHE_FILE):
-    with open(CACHE_FILE) as f:
-        all_markets = json.load(f)
-    print(f"Loaded {len(all_markets)} markets from cache")
-else:
-    url = "https://gamma-api.polymarket.com/markets"
-    all_markets = []
-    offset = 0
-    limit = 500
-
-    while True:
-        params = {
-            "active": "true",
-            "closed": "false",
-            "limit": limit,
-            "offset": offset
-        }
-        response = requests.get(url, params=params)
-        batch = response.json()
-        
-        if not batch:
-            break
-        
-        all_markets.extend(batch)
-        offset += limit
-        print(f"Fetched {len(all_markets)} markets so far...")
+while True:
+    params = {
+        "active": "true",
+        "closed": "false",
+        "limit": limit,
+        "offset": offset
+    }
+    response = requests.get(url, params=params)
+    batch = response.json()
     
-    with open(CACHE_FILE, "w") as f:
-        json.dump(all_markets, f)
-    print(f"Saved {len(all_markets)} markets to cache")
+    if not batch:
+        break
+    
+    all_markets.extend(batch)
+    offset += limit
+    print(f"Fetched {len(all_markets)} markets so far...")
 
+print(f"Total: {len(all_markets)} markets")
 
 # filter for BTC markets
 btc_markets = [
