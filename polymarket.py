@@ -1,27 +1,31 @@
+"""Polymarket CLOB v2 client — using polymarket-apis package.
+
+This wraps polymarket-apis (PyPI) which has full V2 deposit wallet support
+including POLY_1271 (signature_type=3) with proper ERC-7739 signature wrapping.
+
+Architecture:
+- `private_key` is the owner EOA's key (signs orders)
+- `address` is the deposit wallet (holds pUSD, validates via ERC-1271)
+- `signature_type=POLY_1271` uses ERC-7739 wrapped signatures for V2
+
+Earlier we used py-clob-client-v2 which only half-implemented V2 and
+produced unwrapped 65-byte signatures with the EOA as signer. That was
+rejected by the CLOB. polymarket-apis handles V2 correctly.
+"""
+
 import os
-import time
-import hmac
-import hashlib
-import base64
-import json
-import requests
+
 from dotenv import load_dotenv
-from py_clob_client_v2 import (
-    ClobClient,
+from polymarket_apis import PolymarketClobClient
+from polymarket_apis.types.clob_types import (
     OrderArgs,
     OrderType,
-    OrderPayload,
     PartialCreateOrderOptions,
-    Side,
-    BalanceAllowanceParams,
-    AssetType,
-    TradeParams,
+    SignatureType,
 )
 
 
-HOST = "https://clob.polymarket.com"
-CHAIN_ID = 137
-SIGNATURE_TYPE = 1
+CHAIN_ID = 137  # Polygon mainnet
 
 
 # ---------------------------------------------------------------------------
@@ -30,17 +34,14 @@ SIGNATURE_TYPE = 1
 
 def to_decimal_token_id(token_id):
     """Polymarket APIs require ERC-1155 token IDs as decimal strings.
-    Gamma API returns them as hex (0x...). This normalizes both forms.
-
-    Accepts: int, hex string (0x...), or decimal string.
-    Returns: decimal string.
+    Gamma API returns hex (0x...). This normalizes both forms.
     """
     if isinstance(token_id, int):
         return str(token_id)
     if isinstance(token_id, str):
         if token_id.startswith("0x") or token_id.startswith("0X"):
             return str(int(token_id, 16))
-        return token_id  # already decimal
+        return token_id
     raise ValueError(f"Unexpected token_id type: {type(token_id)}")
 
 
@@ -49,7 +50,12 @@ def to_decimal_token_id(token_id):
 # ---------------------------------------------------------------------------
 
 def make_client():
-    """Initialize Polymarket CLOB v2 client."""
+    """Initialize Polymarket V2 deposit wallet client.
+
+    .env required:
+        POLYMARKET_PRIVATE_KEY    — signer EOA private key
+        POLYMARKET_FUNDER_ADDRESS — deposit wallet address (holds pUSD)
+    """
     load_dotenv()
 
     private_key = os.getenv("POLYMARKET_PRIVATE_KEY")
@@ -60,28 +66,17 @@ def make_client():
     if not funder:
         raise ValueError("POLYMARKET_FUNDER_ADDRESS not set in .env")
 
-    # L1 — derive API credentials
-    l1_client = ClobClient(
-        host=HOST,
+    # L1 — derive API creds for this signer
+    client = PolymarketClobClient(
+        private_key=private_key,
+        address=funder,
         chain_id=CHAIN_ID,
-        key=private_key,
-        signature_type=SIGNATURE_TYPE,
-        funder=funder,
+        signature_type=SignatureType.POLY_1271,
     )
-    creds = l1_client.create_or_derive_api_key()
+    creds = client.create_or_derive_api_creds()
+    client.set_api_creds(creds)
 
-    # L2 — full client
-    client = ClobClient(
-        host=HOST,
-        chain_id=CHAIN_ID,
-        key=private_key,
-        creds=creds,
-        signature_type=SIGNATURE_TYPE,
-        funder=funder,
-    )
-
-    # Stash creds + key on the client for raw-HTTP helpers (heartbeat)
-    client._private_key = private_key
+    # Stash for any helpers
     client._funder = funder
     client._creds = creds
 
@@ -93,19 +88,39 @@ def make_client():
 # ---------------------------------------------------------------------------
 
 def get_orderbook(client, token_id):
-    return client.get_order_book(to_decimal_token_id(token_id))
+    """Return order book as a dict (bids/asks lists of {price, size} dicts).
+
+    Wraps OrderBookSummary pydantic model into the same dict shape that
+    py-clob-client used to return, so downstream code (quotes.py) stays
+    unchanged.
+    """
+    book = client.get_order_book(to_decimal_token_id(token_id))
+    return {
+        "asset_id": book.token_id,
+        "market": book.condition_id,
+        "bids": [{"price": str(b.price), "size": str(b.size)} for b in book.bids],
+        "asks": [{"price": str(a.price), "size": str(a.size)} for a in book.asks],
+    }
 
 
 def get_midpoint(client, token_id):
     result = client.get_midpoint(to_decimal_token_id(token_id))
-    return float(result["mid"])
+    # polymarket-apis returns a Midpoint pydantic model
+    return float(result.mid)
 
 
 # ---------------------------------------------------------------------------
 # Order placement / management
 # ---------------------------------------------------------------------------
 
-def place_limit_order(client, token_id, side, price, size, tick_size="0.01", neg_risk=False):
+def place_limit_order(client, token_id, side, price, size,
+                      tick_size="0.01", neg_risk=False):
+    """Place a GTC limit order.
+
+    side: "BUY" or "SELL" (string)
+    price: float between tick_size and 1-tick_size
+    size: float, in shares (not USD)
+    """
     return client.create_and_post_order(
         order_args=OrderArgs(
             token_id=to_decimal_token_id(token_id),
@@ -113,112 +128,124 @@ def place_limit_order(client, token_id, side, price, size, tick_size="0.01", neg
             side=side,
             size=size,
         ),
-        options=PartialCreateOrderOptions(tick_size=tick_size, neg_risk=neg_risk),
+        options=PartialCreateOrderOptions(
+            tick_size=tick_size,
+            neg_risk=neg_risk,
+        ),
         order_type=OrderType.GTC,
     )
 
 
 def cancel_order(client, order_id):
-    return client.cancel_order(OrderPayload(orderID=order_id))
+    return client.cancel_order(order_id)
 
 
 def cancel_all(client):
     return client.cancel_all()
 
 
-def get_open_orders(client):
-    return client.get_open_orders()
+def cancel_orders_for_token(client, token_id):
+    """Cancel all open orders for one token (YES or NO leg)."""
+    return client.cancel_orders_for_token_id(to_decimal_token_id(token_id))
+
+
+def get_open_orders(client, token_id=None, condition_id=None):
+    """Fetch open orders. Filter by token_id or condition_id if given."""
+    kwargs = {}
+    if token_id is not None:
+        kwargs["token_id"] = to_decimal_token_id(token_id)
+    if condition_id is not None:
+        kwargs["condition_id"] = condition_id
+    return client.get_orders(**kwargs)
 
 
 # ---------------------------------------------------------------------------
-# Inventory & lifecycle helpers
+# Inventory & balances
 # ---------------------------------------------------------------------------
 
-def get_trades(client, market_condition_id=None, asset_id=None, before=None, after=None):
-    """Fetch our recent trades. Server controls page size; for older trades,
-    pass `before` (unix timestamp seconds) to paginate.
+def get_pusd_balance(client):
+    """Return COLLATERAL balance in pUSD as a float (already decimal-adjusted)."""
+    return client.get_pusd_balance()
 
-    Args:
-        market_condition_id: filter to one market by condition_id (0x...)
-        asset_id: filter to one outcome token (decimal string)
-        before/after: unix timestamp seconds for pagination
+
+def get_token_balance(client, token_id):
+    """Return YES or NO share balance as a float."""
+    return client.get_token_balance(to_decimal_token_id(token_id))
+
+
+def get_trades(client, condition_id=None, token_id=None,
+               before=None, after=None):
+    """Fetch our recent trades, filtered by market or token.
+
+    before/after: datetime objects (pkg uses datetime, not unix ts).
     """
     kwargs = {}
-    if market_condition_id is not None:
-        kwargs["market"] = market_condition_id
-    if asset_id is not None:
-        kwargs["asset_id"] = to_decimal_token_id(asset_id)
+    if condition_id is not None:
+        kwargs["condition_id"] = condition_id
+    if token_id is not None:
+        kwargs["token_id"] = to_decimal_token_id(token_id)
     if before is not None:
         kwargs["before"] = before
     if after is not None:
         kwargs["after"] = after
-
-    params = TradeParams(**kwargs) if kwargs else TradeParams()
-    return client.get_trades(params)
+    return client.get_trades(**kwargs)
 
 
-def get_balance(client, token_id=None):
-    """Read on-chain balance + allowance.
-
-    If token_id is None: returns USDC collateral balance.
-    If token_id is given: returns conditional token (YES or NO) balance.
-
-    Source of truth for inventory at startup or after a crash.
-    """
-    if token_id is None:
-        params = BalanceAllowanceParams(asset_type=AssetType.COLLATERAL)
-    else:
-        params = BalanceAllowanceParams(
-            asset_type=AssetType.CONDITIONAL,
-            token_id=to_decimal_token_id(token_id),
-        )
-    return client.get_balance_allowance(params)
-
+# ---------------------------------------------------------------------------
+# Heartbeat
+# ---------------------------------------------------------------------------
 
 def post_heartbeat(client):
-    """Send heartbeat to Polymarket.
+    """Send heartbeat. Returns 'ok' string. Package handles ID lifecycle."""
+    return client.send_heartbeat()
 
-    Tries SDK method first; falls back to raw HTTP if missing.
-    If not called every <10s, all open orders auto-cancel (dead-man switch).
+
+# ---------------------------------------------------------------------------
+# Open-orders parsing
+# ---------------------------------------------------------------------------
+
+def parse_open_orders(raw_orders, outcome_filter=None):
+    """Convert OpenOrder pydantic models to a uniform dict shape.
+
+    Args:
+        raw_orders: list[OpenOrder] from get_orders()
+        outcome_filter: "Yes" or "No" (case-sensitive)
+
+    Returns list of dicts: order_id, side, price, size_usd, outcome, asset_id.
+    Filters out fully-matched orders (resting size = 0).
     """
-    # Try SDK wrapper first
-    if hasattr(client, "post_heartbeat"):
-        return client.post_heartbeat()
+    out = []
+    for o in raw_orders:
+        # OpenOrder is a pydantic model; access fields as attributes
+        outcome = getattr(o, "outcome", None)
+        if outcome_filter and outcome != outcome_filter:
+            continue
 
-    # Fallback: raw HTTP with L2 (HMAC) auth
-    return _post_heartbeat_raw(client)
+        original = float(getattr(o, "original_size", 0) or 0)
+        matched = float(getattr(o, "size_matched", 0) or 0)
+        resting_size = original - matched
+        if resting_size <= 0:
+            continue
+
+        price = float(o.price)
+        out.append({
+            "order_id": o.order_id,
+            "side": o.side,
+            "price": price,
+            "size_usd": resting_size * price,
+            "outcome": outcome,
+            "asset_id": o.token_id,
+        })
+    return out
 
 
-def _post_heartbeat_raw(client):
-    """Raw HTTP heartbeat — used when SDK doesn't expose it.
+# ---------------------------------------------------------------------------
+# Backwards-compat shim for bot.py code that still calls yes_position_usd
+# ---------------------------------------------------------------------------
 
-    Builds the L2 HMAC-signed request manually using the creds stashed on
-    the client by make_client().
+def yes_position_usd(client, token_id):
+    """Read YES (or NO) shares balance.
+
+    Returns shares (float). Caller multiplies by current price for USD notional.
     """
-    creds = client._creds
-    method = "POST"
-    path = "/heartbeat"
-    body = ""
-    timestamp = str(int(time.time()))
-
-    # L2 HMAC signature: HMAC-SHA256 over timestamp+method+path+body
-    message = timestamp + method + path + body
-    secret_bytes = base64.urlsafe_b64decode(creds.api_secret)
-    sig = hmac.new(secret_bytes, message.encode("utf-8"), hashlib.sha256).digest()
-    signature = base64.urlsafe_b64encode(sig).decode("utf-8")
-
-    headers = {
-        "POLY_ADDRESS": client._funder,
-        "POLY_SIGNATURE": signature,
-        "POLY_TIMESTAMP": timestamp,
-        "POLY_API_KEY": creds.api_key,
-        "POLY_PASSPHRASE": creds.api_passphrase,
-        "Content-Type": "application/json",
-    }
-
-    resp = requests.post(f"{HOST}{path}", headers=headers, data=body, timeout=10)
-    resp.raise_for_status()
-    try:
-        return resp.json()
-    except ValueError:
-        return {"status": resp.status_code, "text": resp.text}
+    return get_token_balance(client, token_id)
