@@ -2,25 +2,30 @@
 
 Inputs (per call):
     raw_orderbook: from polymarket.get_orderbook()
-    fair_value:    P(YES) from fair_value.py (or 1-P(YES) for NO side)
+    fair_value:    P(YES) from fair_value.py (or 1 - P(YES) for NO side)
     position_usd:  current position in dollar notional
     open_orders:   list of our resting orders
 
 Output: a Decision describing what to cancel and what to place.
 
-Bands sit at percentage offsets from a weighted mid, then are CLAMPED to
-ensure buy quotes never sit at or above best_bid (which would make them
-takers). Cascading clamp guarantees ladder structure (each band ≤ 1 tick
-below the previous).
+Bands sit at percentage offsets from a weighted mid, then are CLAMPED so buy
+quotes never sit at or above best_bid (which would make them takers).
+Cascading clamp guarantees ladder structure (each band ≤ 1 tick below prev).
 
-Two regimes for buy-side band prices:
-- mid >= 0.50: percentage-based bands (band's avg_margin from mid)
-- mid <  0.50: band 0 still %, band N = band N-1 minus N*cascade_step_ticks
+Two regimes for band place prices:
+- mid >= LOW_MID_THRESHOLD: percentage-based bands (band's avg_margin from mid)
+- mid <  LOW_MID_THRESHOLD: band 0 still %, band N = band N-1 minus
+  cascade_step_ticks * tick
 
 The low-mid regime exists because at low prices, percentage bands collapse
-onto each other after rounding (e.g. at mid=0.30, 2% margin = 0.6 ticks,
-which rounds to 1 tick — same as a 4% margin gives 1.2 ticks → 1 tick).
-The cascade regime forces strict 1+ tick separation between bands.
+onto each other after rounding (e.g. at mid=0.30, 2% margin = 0.6 ticks =
+1 tick after rounding — same as a 4% or 6% margin). The cascade regime
+forces strict 1+ tick separation between bands.
+
+Zones (the price ranges where existing orders "belong" to each band) are
+always derived from place prices: band i's zone runs from band i+1's price
++ 1 tick up to band i's price. This guarantees a placed order lands in its
+own band's zone and no other.
 """
 
 import math
@@ -29,17 +34,15 @@ from typing import Optional
 
 import config
 
-
 # ---------------------------------------------------------------------------
-# Mid weights: 40% bid + 40% ask + 20% fair_value
+# Sanity: mid weights must sum to 1
 # ---------------------------------------------------------------------------
 
-MID_WEIGHT_BID = 0.4
-MID_WEIGHT_ASK = 0.4
-MID_WEIGHT_FV = 0.2
-
-# Threshold below which we use cascade-by-ticks instead of percentage bands.
-LOW_MID_THRESHOLD = 0.50
+_weight_sum = (config.MID_WEIGHT_BID + config.MID_WEIGHT_ASK
+               + config.MID_WEIGHT_FV)
+assert abs(_weight_sum - 1.0) < 1e-9, (
+    f"MID_WEIGHT_* must sum to 1.0, got {_weight_sum}"
+)
 
 
 # ---------------------------------------------------------------------------
@@ -95,7 +98,7 @@ class Decision:
 # ---------------------------------------------------------------------------
 
 def filter_book(raw: dict) -> FilteredBook:
-    """Apply MIN_BOOK_LEVEL_NOTIONAL_USD filter."""
+    """Apply MIN_BOOK_LEVEL_NOTIONAL_USD filter to drop dust orders."""
     bids = [BookLevel(float(b["price"]), float(b["size"]))
             for b in raw.get("bids", [])]
     asks = [BookLevel(float(a["price"]), float(a["size"]))
@@ -117,15 +120,16 @@ def filter_book(raw: dict) -> FilteredBook:
 
 
 # ---------------------------------------------------------------------------
-# Mid (weighted)
+# Weighted mid
 # ---------------------------------------------------------------------------
 
 def compute_mid(book: FilteredBook, fair_value: float) -> Optional[float]:
+    """Weighted mid: configurable bid/ask/fair_value weights summing to 1."""
     if book.best_bid is None or book.best_ask is None:
         return None
-    return (MID_WEIGHT_BID * book.best_bid
-            + MID_WEIGHT_ASK * book.best_ask
-            + MID_WEIGHT_FV * fair_value)
+    return (config.MID_WEIGHT_BID * book.best_bid
+            + config.MID_WEIGHT_ASK * book.best_ask
+            + config.MID_WEIGHT_FV * fair_value)
 
 
 # ---------------------------------------------------------------------------
@@ -133,45 +137,52 @@ def compute_mid(book: FilteredBook, fair_value: float) -> Optional[float]:
 # ---------------------------------------------------------------------------
 
 def _round_down_to_tick(price: float) -> float:
-    """Round DOWN to nearest tick. For BUY orders — lower price = safer."""
     tick = config.MARKET["tick_size"]
     return math.floor((price + 1e-9) / tick) * tick
 
 
-def _round_up_to_tick(price: float) -> float:
-    """Round UP to nearest tick. For SELL orders. Currently unused."""
-    tick = config.MARKET["tick_size"]
-    return math.ceil((price - 1e-9) / tick) * tick
-
-
 def _snap_to_tick(price: float) -> float:
-    """Snap to nearest tick grid value, eliminating float artifacts."""
     tick = config.MARKET["tick_size"]
     return round(price / tick) * tick
 
 
+def _in_zone(price: float, zone: tuple[float, float]) -> bool:
+    """Half-tick tolerance to absorb float-precision drift.
+
+    Order prices read back from the API may differ from the placed price
+    by a tiny float epsilon. Strict equality against tick-snapped zone
+    edges would orphan them and trigger needless cancel/replace churn.
+    """
+    low, high = zone
+    tol = config.MARKET["tick_size"] * 0.5
+    return (low - tol) <= price <= (high + tol)
+
+
 # ---------------------------------------------------------------------------
-# Band placement: regime-dependent
+# Band place-prices
 # ---------------------------------------------------------------------------
 
 def compute_band_prices(
-    side: str, bands: list[dict], mid: float,
-    best_bid: float, best_ask: float,
+    bands: list[dict], mid: float, best_bid: float,
 ) -> list[float]:
-    """Return place_price for each band.
+    """Return one place-price per band (BUY-only).
 
-    BUY-only. Two regimes:
-    - High mid (>= 0.50): percentage-based, cascading by 1 tick min
-    - Low mid (< 0.50): band 0 = %, others = previous - cascade_step_ticks
+    Worked example, high-mid regime (mid=0.67, best_bid=0.66):
+      band 0: avg_margin=0.02   → raw=0.67*0.98=0.6566 → snap=0.65 (≤ 0.66)
+      band 1: avg_margin=0.04   → raw=0.67*0.96=0.6432 → snap=0.64 (≤ 0.65-tick)
+      band 2: avg_margin=0.08   → raw=0.67*0.92=0.6164 → snap=0.61 (≤ 0.64-tick)
+      → place prices: [0.65, 0.64, 0.61]
+
+    Worked example, low-mid regime (mid=0.30, best_bid=0.30):
+      band 0: avg_margin=0.02 → raw=0.30*0.98=0.294 → snap=0.29 (≤ 0.30)
+      band 1: cascade=1 tick  → 0.29 - 0.01 = 0.28
+      band 2: cascade=2 ticks → 0.28 - 0.02 = 0.26
+      → place prices: [0.29, 0.28, 0.26]
     """
-    if side != "BUY":
-        raise NotImplementedError("only BUY supported")
-
     tick = config.MARKET["tick_size"]
     prices = []
 
-    if mid >= LOW_MID_THRESHOLD:
-        # Percentage regime
+    if mid >= config.LOW_MID_THRESHOLD:
         ceiling = best_bid
         for band in bands:
             raw = mid * (1 - band["avg_margin"])
@@ -179,57 +190,38 @@ def compute_band_prices(
             clamped = _round_down_to_tick(clamped)
             prices.append(clamped)
             ceiling = _snap_to_tick(clamped - tick)
-    else:
-        # Cascade regime: band 0 by %, others by tick step from previous
-        raw = mid * (1 - bands[0]["avg_margin"])
-        prev = _round_down_to_tick(min(raw, best_bid))
+        return prices
+
+    # Cascade regime
+    raw = mid * (1 - bands[0]["avg_margin"])
+    prev = _round_down_to_tick(min(raw, best_bid))
+    prices.append(prev)
+    for band in bands[1:]:
+        step = band.get("cascade_step_ticks", 1)
+        prev = _snap_to_tick(prev - step * tick)
         prices.append(prev)
-
-        for band in bands[1:]:
-            step = band.get("cascade_step_ticks", 1)
-            prev = _snap_to_tick(prev - step * tick)
-            prices.append(prev)
-
     return prices
 
 
 def compute_band_zones(
-    side: str, bands: list[dict], mid: float,
-    best_bid: float, best_ask: float,
+    bands: list[dict], mid: float, best_bid: float,
 ) -> list[tuple[float, float]]:
-    """Return (low, high) zone for each band. Zones never overlap.
+    """Return (low, high) zone per band. Zones never overlap.
 
-    Order in zone == "belongs to" that band.
+    Always derived from place_prices: band i's zone is the price range from
+    (band i+1's price + 1 tick) up to band i's price. The last band's zone
+    extends one tick below its place price.
+
+    This guarantees each band's place_price falls inside its own zone, so a
+    freshly placed order is always classified as belonging to the band that
+    placed it.
     """
-    if side != "BUY":
-        raise NotImplementedError("only BUY supported")
-
     tick = config.MARKET["tick_size"]
-
-    if mid >= LOW_MID_THRESHOLD:
-        # Percentage regime
-        zones = []
-        ceiling = best_bid
-        for band in bands:
-            raw_high = mid * (1 - band["min_margin"])
-            raw_low = mid * (1 - band["max_margin"])
-            high = min(raw_high, ceiling)
-            high = _round_down_to_tick(high)
-            low = _round_down_to_tick(raw_low)
-            if low > high:
-                low = high
-            zones.append((low, high))
-            ceiling = _snap_to_tick(low - tick)
-        return zones
-
-    # Cascade regime: each zone wraps its place_price.
-    # Band i's zone extends from (band i+1's price + 1 tick) to (band i's price).
-    place_prices = compute_band_prices(side, bands, mid, best_bid, best_ask)
+    place_prices = compute_band_prices(bands, mid, best_bid)
     zones = []
     for i, p in enumerate(place_prices):
         if i + 1 < len(place_prices):
-            next_p = place_prices[i + 1]
-            low = _snap_to_tick(next_p + tick)
+            low = _snap_to_tick(place_prices[i + 1] + tick)
         else:
             low = _snap_to_tick(p - tick)
         high = p
@@ -239,11 +231,9 @@ def compute_band_zones(
     return zones
 
 
-def orders_in_zone(orders: list[OpenOrder], zone: tuple[float, float],
-                   side: str) -> list[OpenOrder]:
-    low, high = zone
-    return [o for o in orders
-            if o.side == side and low <= o.price <= high]
+def orders_in_zone(orders: list[OpenOrder], zone: tuple[float, float]
+                   ) -> list[OpenOrder]:
+    return [o for o in orders if _in_zone(o.price, zone)]
 
 
 # ---------------------------------------------------------------------------
@@ -251,7 +241,7 @@ def orders_in_zone(orders: list[OpenOrder], zone: tuple[float, float],
 # ---------------------------------------------------------------------------
 
 def decide_band(
-    side: str, band: dict, band_index: int, n_bands: int,
+    band: dict, band_index: int, n_bands: int,
     place_price: float, in_band: list[OpenOrder],
 ) -> tuple[list[str], list[PlacementAction]]:
     """For one band: return (cancels, places).
@@ -266,36 +256,31 @@ def decide_band(
 
     if current < band["min_amount"]:
         deficit = band["avg_amount"] - current
-        # Skip tiny deficits (float-rounding). Server rejects size=0.
-        # Floor: need to be able to place at least order_min_size shares.
         min_placement_usd = config.MARKET["order_min_size"] * place_price
         if deficit >= min_placement_usd:
             places.append(PlacementAction(
-                side=side, price=place_price, size_usd=deficit,
+                side="BUY", price=place_price, size_usd=deficit,
                 band_index=band_index,
             ))
 
     elif current > band["max_amount"]:
         excess = current - band["avg_amount"]
         cancels.extend(_select_orders_to_cancel(
-            in_band, excess, side, band_index, n_bands))
+            in_band, excess, band_index, n_bands))
 
     return cancels, places
 
 
 def _select_orders_to_cancel(in_band: list[OpenOrder], excess_usd: float,
-                             side: str, band_index: int, n_bands: int
-                             ) -> list[str]:
-    """Inner band: cancel closest to mid. Outer: furthest. Middle: smallest first."""
+                             band_index: int, n_bands: int) -> list[str]:
+    """Inner band: cancel closest to mid first. Outer: furthest. Middle: smallest."""
     is_inner = band_index == 0
     is_outer = band_index == n_bands - 1
 
     if is_inner:
-        sorted_orders = sorted(in_band,
-                               key=lambda o: -o.price if side == "BUY" else o.price)
+        sorted_orders = sorted(in_band, key=lambda o: -o.price)
     elif is_outer:
-        sorted_orders = sorted(in_band,
-                               key=lambda o: o.price if side == "BUY" else -o.price)
+        sorted_orders = sorted(in_band, key=lambda o: o.price)
     else:
         sorted_orders = sorted(in_band, key=lambda o: o.size_usd)
 
@@ -334,10 +319,8 @@ def check_halts(book: FilteredBook, fair_value: float, mid: Optional[float]
 # Position-limit gate
 # ---------------------------------------------------------------------------
 
-def position_allows_side(side: str, position_usd: float) -> bool:
-    if side == "BUY" and position_usd >= config.POSITION_LIMIT_USD:
-        return False
-    return True
+def position_allows_buy(position_usd: float) -> bool:
+    return position_usd < config.POSITION_LIMIT_USD
 
 
 # ---------------------------------------------------------------------------
@@ -367,12 +350,11 @@ def compute_decision_for_book(
 
     cancels = []
     places = []
-    side = "BUY"
     bands = config.BUY_BANDS
     n_bands = len(bands)
 
-    if not position_allows_side(side, position_usd):
-        cancels.extend(o.order_id for o in open_orders if o.side == side)
+    if not position_allows_buy(position_usd):
+        cancels.extend(o.order_id for o in open_orders if o.side == "BUY")
         return Decision(
             halt=False, halt_reason=None,
             cancel_order_ids=cancels, place=[],
@@ -380,25 +362,22 @@ def compute_decision_for_book(
             book_summary=f"{token_label} bb={book.best_bid} ba={book.best_ask} (at limit)",
         )
 
-    side_orders = [o for o in open_orders if o.side == side]
+    buy_orders = [o for o in open_orders if o.side == "BUY"]
+    place_prices = compute_band_prices(bands, mid, book.best_bid)
+    zones = compute_band_zones(bands, mid, book.best_bid)
 
-    place_prices = compute_band_prices(side, bands, mid,
-                                       book.best_bid, book.best_ask)
-    zones = compute_band_zones(side, bands, mid,
-                               book.best_bid, book.best_ask)
 
-    # Cancel any orders not in any band's zone
-    for o in side_orders:
-        in_some_band = any(low <= o.price <= high for (low, high) in zones)
-        if not in_some_band:
+    # Cancel orders not in any band's zone
+    for o in buy_orders:
+        if not any(_in_zone(o.price, z) for z in zones):
             cancels.append(o.order_id)
 
     # Per-band: top up if under, trim if over
     for i, band in enumerate(bands):
-        in_band = [o for o in orders_in_zone(side_orders, zones[i], side)
+        in_band = [o for o in orders_in_zone(buy_orders, zones[i])
                    if o.order_id not in cancels]
         band_cancels, band_places = decide_band(
-            side=side, band=band, band_index=i, n_bands=n_bands,
+            band=band, band_index=i, n_bands=n_bands,
             place_price=place_prices[i], in_band=in_band,
         )
         cancels.extend(band_cancels)

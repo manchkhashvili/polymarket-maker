@@ -1,87 +1,93 @@
-"""Configuration for the bot. All knobs live here.
+"""Configuration for the bot. All tuning knobs live here.
 
-Change values, restart the bot. Logic stays in quotes.py and bot.py.
+To pick a new market: run scan_markets.py, paste the printed MARKET block
+into this file, then restart the bot.
+
+To tune band sizing or margins: edit BUY_BANDS, restart. No state cleanup
+needed — the bot reconciles to whatever orders are on the book.
 """
 
 # ---------------------------------------------------------------------------
-# Market — the one we're quoting
+# Market — the one we're quoting (paste from scan_markets.py)
 # ---------------------------------------------------------------------------
 
 MARKET = {
-    "question": "Will the price of Bitcoin be above $80,000 on May 12?",
-    "strike": 80000.0,
-    "condition_id": "0x1de721694086a3b2593b8c3913dbd170ae1f4a61d38a8d51aa867cd926dd2303",
-    "yes_token_id": "11634396538218107281135357163478170594081093602304382685782922310980383522085",
-    "no_token_id": "44834907847934266838952239340644968889872269175657448803345123831641867940278",
+    "question": 'Will the price of Bitcoin be above $82,000 on May 12?',
+    "strike": 82000.0,
+    "condition_id": '0x2cd537e81b32d07ba507583845c4e7293a4a2fd31d84ede408bf3ccfaff5ef3b',
+    "yes_token_id": '17770279716949306164872169507096729074013047200670657822469590749276437127099',
+    "no_token_id": '37886956115397590527830728797017886430856021221904242366134485571645362357104',
     "tick_size": 0.01,
     "order_min_size": 5,
     "neg_risk": False,
-    "expiry_iso": "2026-05-12T16:00:00Z",
+    "expiry_iso": '2026-05-12T16:00:00Z',
 }
-# Which side we quote in v1. "YES" only.
-QUOTE_TOKEN = "yes_token_id"
 
 # ---------------------------------------------------------------------------
-# Book filtering — ignore noise orders smaller than this in dollar notional.
-# Best bid/ask used in mid calculation come from the *filtered* book.
+# Mid computation
 # ---------------------------------------------------------------------------
 
+# Drop dust orders below this notional when computing best_bid/best_ask
+# (and therefore mid). Higher = "where real money sits" is the mid.
 MIN_BOOK_LEVEL_NOTIONAL_USD = 50.0
 
+# Weighted mid: bid + ask + fair_value weights. Must sum to 1.
+# Lower FV weight = more book-following. Higher = more model-driven.
+MID_WEIGHT_BID = 0.4
+MID_WEIGHT_ASK = 0.4
+MID_WEIGHT_FV = 0.2
+
+# Below this mid, switch from percentage bands to tick-cascade bands.
+# Reason: at low prices, percentage margins collapse onto the same tick
+# after rounding (see quotes.py docstring).
+LOW_MID_THRESHOLD = 0.50
+
 # ---------------------------------------------------------------------------
-# Bands — three per side, mirrored buy/sell.
+# Bands — applied to YES and NO books independently. BUY-only.
 #
-# Margins are PERCENTAGE OFFSETS from mid. So minMargin=0.01 = 1% from mid.
-#   Buy bands sit BELOW mid by minMargin..maxMargin.
-#   Sell bands sit ABOVE mid by minMargin..maxMargin.
-# Amounts are DOLLAR NOTIONAL (not shares).
-# ---------------------------------------------------------------------------
-# ---------------------------------------------------------------------------
-# Bands — applied to BOTH the YES book and NO book independently.
-# Margins are PERCENTAGE OFFSETS from each book's local mid.
-# Amounts are DOLLAR NOTIONAL.
+# avg_margin is the percentage offset below mid where the band places orders
+# (e.g. 0.02 = 2% below mid). Amounts are dollar notional.
+#
+# cascade_step_ticks is used only when mid < LOW_MID_THRESHOLD. Band 0 always
+# uses its avg_margin; bands 1+ step down by cascade_step_ticks from the
+# previous band's place price.
 # ---------------------------------------------------------------------------
 
 BUY_BANDS = [
-    {"min_margin": 0.015, "avg_margin": 0.02, "max_margin": 0.03,
-     "cascade_step_ticks": None,  # band 0 uses % even in low regime
-     "min_amount": 5.0, "avg_amount": 5.0, "max_amount": 10.0},
-    {"min_margin": 0.03, "avg_margin": 0.04, "max_margin": 0.06,
-     "cascade_step_ticks": 1,  # 1 tick below band 0
-     "min_amount": 10.0, "avg_amount": 10.0, "max_amount": 20.0},
-    {"min_margin": 0.06, "avg_margin": 0.08, "max_margin": 0.10,
-     "cascade_step_ticks": 2,  # 2 ticks below band 1
-     "min_amount": 15.0, "avg_amount": 15.0, "max_amount": 30.0},
+    {"avg_margin": 0.01, "cascade_step_ticks": None,
+     "min_amount": 4.0, "avg_amount": 5.0, "max_amount": 10.0},
+    {"avg_margin": 0.025, "cascade_step_ticks": 1,
+     "min_amount": 8.0, "avg_amount": 10.0, "max_amount": 20.0},
+    {"avg_margin": 0.05, "cascade_step_ticks": 1,
+     "min_amount": 12.0, "avg_amount": 15.0, "max_amount": 30.0},
 ]
 
-# Both YES and NO use the same bands. We only quote BUY orders on each.
-# (No SELL orders — selling requires owned inventory; v1 stays buy-only.)
-
-POSITION_LIMIT_USD = 80.0  # max long per token
+# Max long exposure per token (YES and NO each have their own limit).
+POSITION_LIMIT_USD = 80.0
 
 # ---------------------------------------------------------------------------
 # Halt conditions
 # ---------------------------------------------------------------------------
 
-# Don't quote markets where mid is too close to 0 or 1 (bad economics)
+# Don't quote markets where mid is too close to 0 or 1 — at these extremes
+# one tick is a large fraction of price and the economics break down.
 MID_QUOTING_RANGE = (0.10, 0.90)
 
-# Halt when fair value disagrees with book mid by this many ticks
+# Halt when fair value disagrees with book mid by this many ticks.
 FV_HALT_TICKS = 5
-
-# Halt when one side of the filtered book has no liquidity at all
-HALT_ON_EMPTY_FILTERED_BOOK = True
 
 # ---------------------------------------------------------------------------
 # Loop & lifecycle
 # ---------------------------------------------------------------------------
 
-POLL_INTERVAL_SEC = 3
+POLL_INTERVAL_SEC = 1.5
 HEARTBEAT_INTERVAL_SEC = 5
 
-# Time-to-expiry shutdown
+# Hours before expiry: stop placing new orders (let existing ones fill).
 STOP_NEW_ORDERS_BEFORE_EXPIRY_HOURS = 5
+
+# Hours before expiry: cancel all orders and shut down.
 CANCEL_ALL_BEFORE_EXPIRY_HOURS = 2
 
-# Dry-run flag — when True, log decisions but don't place real orders
+# Log decisions but don't actually place/cancel orders. Useful for testing.
 DRY_RUN = False
