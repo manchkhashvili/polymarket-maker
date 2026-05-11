@@ -17,7 +17,7 @@ def probability_above(spot, strike, T_years, iv):
     if T_years <= 0:
         return 1.0 if spot > strike else 0.0
     
-    d2 = (math.log(spot / strike) + (-iv ** 2 / 2) * T_years) / (iv * math.sqrt(T_years))
+    d2 = (math.log(spot / strike) + (-(iv ** 2)/ 2) * T_years) / (iv * math.sqrt(T_years))
     return norm.cdf(d2)
 
 
