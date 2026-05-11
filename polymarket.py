@@ -1,16 +1,17 @@
-"""Polymarket CLOB v2 client — using polymarket-apis package.
+"""Polymarket CLOB v2 client wrapper.
 
-This wraps polymarket-apis (PyPI) which has full V2 deposit wallet support
-including POLY_1271 (signature_type=3) with proper ERC-7739 signature wrapping.
+Wraps polymarket-apis (PyPI). All Polymarket-specific knowledge lives here;
+the rest of the code uses these functions and is SDK-agnostic.
 
-Architecture:
-- `private_key` is the owner EOA's key (signs orders)
-- `address` is the deposit wallet (holds pUSD, validates via ERC-1271)
-- `signature_type=POLY_1271` uses ERC-7739 wrapped signatures for V2
+V2 deposit wallet auth (two keys):
+- POLYMARKET_PRIVATE_KEY = signer EOA's private key (signs orders)
+- POLYMARKET_FUNDER_ADDRESS = deposit wallet address (holds pUSD balance)
+- The signer must be authorized on the funder via Polymarket's web UI first.
+- POLY_1271 = ERC-1271 wallet validation with ERC-7739 wrapped signatures.
 
-Earlier we used py-clob-client-v2 which only half-implemented V2 and
-produced unwrapped 65-byte signatures with the EOA as signer. That was
-rejected by the CLOB. polymarket-apis handles V2 correctly.
+Why polymarket-apis instead of py-clob-client-v2: the latter half-implemented
+V2 and produced 65-byte unwrapped signatures the CLOB rejects. polymarket-apis
+handles V2 correctly.
 """
 
 import os
@@ -34,14 +35,13 @@ CHAIN_ID = 137  # Polygon mainnet
 
 def to_decimal_token_id(token_id):
     """Polymarket APIs require ERC-1155 token IDs as decimal strings.
-    Gamma API returns hex (0x...). This normalizes both forms.
-    """
-    if isinstance(token_id, int):
-        return str(token_id)
+    Gamma returns hex (0x...); the CLOB returns decimal. Normalize both."""
     if isinstance(token_id, str):
-        if token_id.startswith("0x") or token_id.startswith("0X"):
+        if token_id.startswith(("0x", "0X")):
             return str(int(token_id, 16))
         return token_id
+    if isinstance(token_id, int):
+        return str(token_id)
     raise ValueError(f"Unexpected token_id type: {type(token_id)}")
 
 
@@ -50,23 +50,16 @@ def to_decimal_token_id(token_id):
 # ---------------------------------------------------------------------------
 
 def make_client():
-    """Initialize Polymarket V2 deposit wallet client.
-
-    .env required:
-        POLYMARKET_PRIVATE_KEY    — signer EOA private key
-        POLYMARKET_FUNDER_ADDRESS — deposit wallet address (holds pUSD)
-    """
+    """Initialize a V2-authenticated CLOB client from .env."""
     load_dotenv()
 
     private_key = os.getenv("POLYMARKET_PRIVATE_KEY")
     funder = os.getenv("POLYMARKET_FUNDER_ADDRESS")
-
     if not private_key:
         raise ValueError("POLYMARKET_PRIVATE_KEY not set in .env")
     if not funder:
         raise ValueError("POLYMARKET_FUNDER_ADDRESS not set in .env")
 
-    # L1 — derive API creds for this signer
     client = PolymarketClobClient(
         private_key=private_key,
         address=funder,
@@ -75,11 +68,6 @@ def make_client():
     )
     creds = client.create_or_derive_api_creds()
     client.set_api_creds(creds)
-
-    # Stash for any helpers
-    client._funder = funder
-    client._creds = creds
-
     return client
 
 
@@ -88,12 +76,8 @@ def make_client():
 # ---------------------------------------------------------------------------
 
 def get_orderbook(client, token_id):
-    """Return order book as a dict (bids/asks lists of {price, size} dicts).
-
-    Wraps OrderBookSummary pydantic model into the same dict shape that
-    py-clob-client used to return, so downstream code (quotes.py) stays
-    unchanged.
-    """
+    """Return order book as a plain dict (bids/asks of {price, size}).
+    Output matches the old py-clob-client shape so quotes.py stays unchanged."""
     book = client.get_order_book(to_decimal_token_id(token_id))
     return {
         "asset_id": book.token_id,
@@ -103,23 +87,18 @@ def get_orderbook(client, token_id):
     }
 
 
-def get_midpoint(client, token_id):
-    result = client.get_midpoint(to_decimal_token_id(token_id))
-    # polymarket-apis returns a Midpoint pydantic model
-    return float(result.mid)
-
-
 # ---------------------------------------------------------------------------
 # Order placement / management
 # ---------------------------------------------------------------------------
 
-def place_limit_order(client, token_id, side, price, size,
-                      tick_size="0.01", neg_risk=False):
+def place_limit_order(client, token_id, side, price, size, tick_size, neg_risk):
     """Place a GTC limit order.
 
-    side: "BUY" or "SELL" (string)
-    price: float between tick_size and 1-tick_size
-    size: float, in shares (not USD)
+    side: "BUY" or "SELL"
+    price: float, between tick_size and 1 - tick_size
+    size: float, shares (not USD notional)
+    tick_size: str like "0.01"
+    neg_risk: bool, market-specific
     """
     return client.create_and_post_order(
         order_args=OrderArgs(
@@ -145,12 +124,13 @@ def cancel_all(client):
 
 
 def cancel_orders_for_token(client, token_id):
-    """Cancel all open orders for one token (YES or NO leg)."""
+    """Cancel all open orders for one token (YES or NO leg).
+    Not used by the bot loop; exposed for ad-hoc cleanup."""
     return client.cancel_orders_for_token_id(to_decimal_token_id(token_id))
 
 
 def get_open_orders(client, token_id=None, condition_id=None):
-    """Fetch open orders. Filter by token_id or condition_id if given."""
+    """All open orders. Optional filters: token_id, condition_id."""
     kwargs = {}
     if token_id is not None:
         kwargs["token_id"] = to_decimal_token_id(token_id)
@@ -160,25 +140,21 @@ def get_open_orders(client, token_id=None, condition_id=None):
 
 
 # ---------------------------------------------------------------------------
-# Inventory & balances
+# Balances & trades (diagnostic — not used by the bot loop)
 # ---------------------------------------------------------------------------
 
 def get_pusd_balance(client):
-    """Return COLLATERAL balance in pUSD as a float (already decimal-adjusted)."""
+    """pUSD collateral balance as a float."""
     return client.get_pusd_balance()
 
 
-def get_token_balance(client, token_id):
-    """Return YES or NO share balance as a float."""
+def get_token_shares(client, token_id):
+    """Outright YES or NO share balance as a float."""
     return client.get_token_balance(to_decimal_token_id(token_id))
 
 
-def get_trades(client, condition_id=None, token_id=None,
-               before=None, after=None):
-    """Fetch our recent trades, filtered by market or token.
-
-    before/after: datetime objects (pkg uses datetime, not unix ts).
-    """
+def get_trades(client, condition_id=None, token_id=None, before=None, after=None):
+    """Recent trades, optionally filtered. before/after take datetimes."""
     kwargs = {}
     if condition_id is not None:
         kwargs["condition_id"] = condition_id
@@ -196,7 +172,7 @@ def get_trades(client, condition_id=None, token_id=None,
 # ---------------------------------------------------------------------------
 
 def post_heartbeat(client):
-    """Send heartbeat. Returns 'ok' string. Package handles ID lifecycle."""
+    """CLOB heartbeat. Keeps the API key marked active."""
     return client.send_heartbeat()
 
 
@@ -205,25 +181,17 @@ def post_heartbeat(client):
 # ---------------------------------------------------------------------------
 
 def parse_open_orders(raw_orders, outcome_filter=None):
-    """Convert OpenOrder pydantic models to a uniform dict shape.
+    """Convert OpenOrder pydantic models into uniform dicts.
 
-    Args:
-        raw_orders: list[OpenOrder] from get_orders()
-        outcome_filter: "Yes" or "No" (case-sensitive)
-
-    Returns list of dicts: order_id, side, price, size_usd, outcome, asset_id.
-    Filters out fully-matched orders (resting size = 0).
+    outcome_filter: "Yes" or "No" (case-sensitive, matches Polymarket's casing).
+    Fully-matched orders (resting size 0) are dropped.
     """
     out = []
     for o in raw_orders:
-        # OpenOrder is a pydantic model; access fields as attributes
-        outcome = getattr(o, "outcome", None)
-        if outcome_filter and outcome != outcome_filter:
+        if outcome_filter is not None and o.outcome != outcome_filter:
             continue
 
-        original = float(getattr(o, "original_size", 0) or 0)
-        matched = float(getattr(o, "size_matched", 0) or 0)
-        resting_size = original - matched
+        resting_size = float(o.original_size) - float(o.size_matched)
         if resting_size <= 0:
             continue
 
@@ -233,19 +201,7 @@ def parse_open_orders(raw_orders, outcome_filter=None):
             "side": o.side,
             "price": price,
             "size_usd": resting_size * price,
-            "outcome": outcome,
+            "outcome": o.outcome,
             "asset_id": o.token_id,
         })
     return out
-
-
-# ---------------------------------------------------------------------------
-# Backwards-compat shim for bot.py code that still calls yes_position_usd
-# ---------------------------------------------------------------------------
-
-def yes_position_usd(client, token_id):
-    """Read YES (or NO) shares balance.
-
-    Returns shares (float). Caller multiplies by current price for USD notional.
-    """
-    return get_token_balance(client, token_id)
